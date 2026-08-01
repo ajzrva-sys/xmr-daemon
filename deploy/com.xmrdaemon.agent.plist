@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.xmrdaemon.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>HOME_PATH/bin/xmr-daemon</string>
+        <string>agent</string>
+        <string>--server</string>
+        <string>localhost:9696</string>
+        <string>--name</string>
+        <string>MINER_NAME</string>
+        <string>--token-file</string>
+        <string>HOME_PATH/.config/xmr-daemon/token</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>HOME_PATH/.local/state/xmr-daemon/agent.err</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+</dict>
+</plist>

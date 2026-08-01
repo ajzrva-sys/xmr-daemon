@@ -1,0 +1,1122 @@
+#!/usr/bin/env python3
+"""
+XMR Daemon — distributed Monero mining monitor.
+
+Three modes:
+  xmr-daemon serve  [--host HOST] [--port PORT]  Start aggregation server
+  xmr-daemon agent  [--server HOST:PORT]  Report local XMRig stats to server
+  xmr-daemon watch  [--server HOST:PORT]  Live dashboard
+
+Server aggregates reports from all agents. Agents poll local XMRig HTTP API.
+Dashboard connects to server for live combined + per-miner view.
+"""
+
+import argparse
+import concurrent.futures
+import json
+import math
+import os
+import re
+import select
+import secrets
+import shlex
+import socket
+import subprocess
+import sys
+import termios
+import time
+import tty
+import unicodedata
+import urllib.request
+from datetime import datetime
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from threading import Lock, Thread
+
+# ── Rich ──────────────────────────────────────────────────────────
+try:
+    from rich.console import Console
+    from rich.live import Live
+    from rich.layout import Layout
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+    from rich import box
+    HAS_RICH = True
+except ImportError:
+    HAS_RICH = False
+
+# ── Config defaults ────────────────────────────────────────────────
+DEFAULT_SERVER_PORT = 9696
+DEFAULT_XMRIG_PORT = 8080
+STALE_SECONDS = 30
+MAX_REPORT_BYTES = 64 * 1024
+MAX_MINER_ID_LENGTH = 128
+MAX_MINERS = 256
+
+
+# ── Formatting ────────────────────────────────────────────────────
+def fmt_hash(hs):
+    if hs is None or hs == 0:
+        return "—"
+    if hs >= 1_000_000:
+        return f"{hs/1_000_000:.2f} MH/s"
+    elif hs >= 1_000:
+        return f"{hs/1_000:.2f} KH/s"
+    return f"{hs:.0f} H/s"
+
+
+def fmt_uptime(seconds):
+    if seconds < 60:
+        return f"{seconds}s"
+    elif seconds < 3600:
+        return f"{seconds//60}m {seconds%60}s"
+    else:
+        h = seconds // 3600
+        m = (seconds % 3600) // 60
+        return f"{h}h {m}m"
+
+
+def fmt_ago(ts):
+    """How long ago was this timestamp (seconds)?"""
+    if ts is None:
+        return "never"
+    ago = time.time() - ts
+    if ago < 5:
+        return "now"
+    elif ago < 60:
+        return f"{int(ago)}s ago"
+    elif ago < 3600:
+        return f"{int(ago/60)}m ago"
+    return f"{int(ago/3600)}h ago"
+
+
+# ── HTTP helpers ──────────────────────────────────────────────────
+def _auth_headers(token=None):
+    headers = {"User-Agent": "xmr-daemon/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _api_get(url, token=None):
+    req = urllib.request.Request(url, headers=_auth_headers(token))
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.loads(r.read())
+
+
+def _api_post(url, data, token=None):
+    body = json.dumps(data).encode()
+    headers = _auth_headers(token)
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers)
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.loads(r.read())
+
+
+def positive_int(value):
+    value = int(value)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return value
+
+
+def valid_port(value):
+    value = int(value)
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError("must be between 1 and 65535")
+    return value
+
+
+def normalize_wallet_suffix(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9]{5}", value):
+        raise ValueError("wallet_suffix must be exactly 5 alphanumeric characters")
+    return value
+
+
+def wallet_suffix_arg(value):
+    try:
+        return normalize_wallet_suffix(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def load_token_file(path):
+    """Read a private shared-token file without exposing the token in argv."""
+    if not path:
+        return None
+    path = os.path.expanduser(path)
+    stat_result = os.stat(path)
+    if os.name != "nt" and stat_result.st_mode & 0o077:
+        raise ValueError("token file must not be accessible by group or others")
+    if stat_result.st_size > 1024:
+        raise ValueError("token file is too large")
+    with open(path, encoding="utf-8") as handle:
+        token = handle.read().strip()
+    if not 16 <= len(token) <= 512 or any(ord(char) < 33 for char in token):
+        raise ValueError("token must contain 16-512 non-whitespace characters")
+    return token
+
+
+# ── Local miner controls ──────────────────────────────────────────
+CONTROL_METHODS = {
+    "systemd-user", "systemd-system", "launchd-user",
+    "launchd-system", "tmux",
+}
+
+
+def _control_text(miner, field, pattern=None):
+    value = miner.get(field)
+    if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
+        raise ValueError(f"control miner {field} must be a non-empty string")
+    if pattern and not re.fullmatch(pattern, value):
+        raise ValueError(f"control miner {field} contains unsupported characters")
+    return value
+
+
+def build_control_command(miner, action):
+    """Build one fixed-method pause/resume command without invoking a shell."""
+    if not isinstance(miner, dict):
+        raise ValueError("control miner must be an object")
+    _control_text(miner, "name")
+    if action not in ("pause", "resume"):
+        raise ValueError("control action must be pause or resume")
+
+    method = miner.get("method")
+    if method not in CONTROL_METHODS:
+        raise ValueError(f"unsupported control method: {method}")
+
+    if method.startswith("systemd-"):
+        unit = _control_text(miner, "unit", r"[A-Za-z0-9_.@-]+")
+        argv = ["systemctl"]
+        if method == "systemd-user":
+            argv.append("--user")
+        else:
+            argv = ["sudo", "-n", *argv]
+        argv.extend(["stop" if action == "pause" else "start", unit])
+    elif method == "launchd-system":
+        label = _control_text(miner, "label", r"[A-Za-z0-9_.-]+")
+        if action == "pause":
+            argv = ["sudo", "-n", "launchctl", "bootout", f"system/{label}"]
+        else:
+            plist = _control_text(miner, "plist")
+            if not plist.startswith("/"):
+                raise ValueError("control miner plist must be an absolute path")
+            argv = ["sudo", "-n", "launchctl", "bootstrap", "system", plist]
+    else:
+        label_field = "session" if method == "tmux" else "label"
+        label = _control_text(miner, label_field, r"[A-Za-z0-9_.-]+")
+        if action == "pause":
+            if method == "tmux":
+                argv = ["tmux", "kill-session", "-t", label]
+            else:
+                argv = ["launchctl", "remove", label]
+        else:
+            executable = _control_text(miner, "executable")
+            if not executable.startswith("/"):
+                raise ValueError("control miner executable must be an absolute path")
+            args = miner.get("args", [])
+            if not isinstance(args, list) or not all(
+                isinstance(arg, str) and not any(ord(c) < 32 for c in arg)
+                for arg in args
+            ):
+                raise ValueError("control miner args must be strings")
+            if method == "tmux":
+                argv = ["tmux", "new-session", "-d", "-s", label,
+                        executable, *args]
+            else:
+                argv = ["launchctl", "submit", "-l", label, "--",
+                        executable, *args]
+
+    host = miner.get("host")
+    if host is not None:
+        host = _control_text(miner, "host", r"[A-Za-z0-9_.:-]+")
+        user = miner.get("user")
+        if user is not None:
+            user = _control_text(miner, "user", r"[A-Za-z0-9_.-]+")
+            target = f"{user}@{host}"
+        else:
+            target = host
+        return [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30",
+            target, shlex.join(argv),
+        ]
+    return argv
+
+
+def load_control_config(path):
+    with open(os.path.expanduser(path), encoding="utf-8") as handle:
+        config = json.load(handle)
+    miners = config.get("miners") if isinstance(config, dict) else None
+    if not isinstance(miners, list) or not miners:
+        raise ValueError("control config must contain a non-empty miners list")
+    if len(miners) > 64:
+        raise ValueError("control config has too many miners")
+    for miner in miners:
+        build_control_command(miner, "pause")
+        build_control_command(miner, "resume")
+    return miners
+
+
+def run_control_action(path, action):
+    miners = load_control_config(path)
+
+    def run_one(miner):
+        command = build_control_command(miner, action)
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=90, check=False,
+            )
+            output = result.stderr or result.stdout
+            detail = output.strip().splitlines()
+            launchd_async = (
+                action == "pause"
+                and miner.get("method") == "launchd-system"
+                and "Operation now in progress" in output
+            )
+            already_paused = (
+                action == "pause"
+                and miner.get("method") in ("launchd-user", "launchd-system", "tmux")
+                and (
+                    any(marker in output for marker in (
+                        "Could not find specified service",
+                        "No such process",
+                        "no server running",
+                        "can't find session",
+                    ))
+                    or (
+                        miner.get("method") == "launchd-user"
+                        and result.returncode == 3
+                        and not output
+                    )
+                )
+            )
+            return {
+                "name": miner["name"],
+                "ok": result.returncode == 0 or launchd_async or already_paused,
+                "detail": detail[-1] if detail else "",
+            }
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return {"name": miner["name"], "ok": False, "detail": str(error)}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(miners))) as pool:
+        return list(pool.map(run_one, miners))
+
+
+# ── Fetch from XMRig ──────────────────────────────────────────────
+def fetch_xmrig(host="127.0.0.1", port=DEFAULT_XMRIG_PORT):
+    """Query local XMRig HTTP API, return {hashrate, uptime, shares, ...}."""
+    url = f"http://{host}:{port}/2/summary"
+    try:
+        data = _api_get(url)
+    except Exception:
+        try:
+            data = _api_get(f"http://{host}:{port}/1/summary")
+        except Exception:
+            return None
+
+    hr_total = data.get("hashrate", {}).get("total", [0, 0, 0])
+    # total is [10s, 60s, 15m] — prefer 60s, fall back to 10s
+    hr = 0
+    if isinstance(hr_total, list) and len(hr_total) >= 2:
+        hr = hr_total[1] or hr_total[0] or 0  # 60s → 10s fallback
+    elif isinstance(hr_total, (int, float)):
+        hr = hr_total
+        hr_total = [hr, hr, hr]
+    else:
+        hr_total = [0, 0, 0]
+
+    results = data.get("results", {})
+    shares_good = results.get("shares_good", 0) or 0
+    shares_bad = results.get("shares_bad", 0) or 0
+
+    return {
+        "hostname": socket.gethostname(),
+        "hashrate": hr,
+        "hashrate_10s": (hr_total[0] or 0) if len(hr_total) >= 1 else 0,
+        "uptime": data.get("uptime", 0) or 0,
+        "shares_good": shares_good,
+        "shares_bad": shares_bad,
+        "algo": data.get("algo", "rx/0"),
+        "difficulty": data.get("results", {}).get("diff_current", 0) or 0,
+        "hugepages": data.get("hugepages", [False, False, False]),
+        "worker_id": data.get("worker_id", "unknown"),
+    }
+
+
+# ── Stdout log parsing ────────────────────────────────────────────
+def parse_xmrig_line(line):
+    """Extract hashrate from XMRig log line. Returns dict or None.
+
+    XMRig format: speed 10s/60s/15m 6500.0 6400.0 6300.0 H/s max 7000.0 H/s
+    Also handles: [timestamp]  miner  speed 10s/60s/15m ..."""
+    # XMRig may emit ANSI colors to redirected output.
+    clean = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line.strip())
+
+    # Rolling averages are "n/a" until enough time has elapsed.
+    m = re.search(
+        r'speed\s+\S+\s+(\S+)\s+(\S+)\s+(\S+)\s+H/s\s+max\s+(\S+)',
+        clean,
+    )
+    if m:
+        try:
+            rates = [None if value == "n/a" else float(value) for value in m.groups()]
+        except ValueError:
+            return None
+        rate_10s, rate_60s, rate_15m, rate_max = rates
+        if rate_10s is None:
+            return None
+        return {
+            "hashrate_10s": rate_10s,
+            "hashrate": rate_60s or rate_10s,
+            "hashrate_60s": rate_60s or 0,
+            "hashrate_15m": rate_15m or 0,
+            "hashrate_max": rate_max or 0,
+        }
+
+    # Also try: "accepted" lines for share count
+    m = re.search(r'accepted\s+\((\d+)/(\d+)\)', clean)
+    if m:
+        return {"shares_good": int(m.group(1)), "shares_bad": int(m.group(2))}
+
+    return None
+
+
+def fetch_from_log(logfile):
+    """Read last relevant XMRig log lines, return merged stats dict or None."""
+    if not os.path.exists(logfile):
+        return None
+
+    try:
+        with open(logfile, 'r') as f:
+            # Read last 50 lines (enough for a speed line)
+            f.seek(0, 2)
+            size = f.tell()
+            if size == 0:
+                return None
+            f.seek(max(0, size - 4096))
+            lines = f.readlines()[-50:]
+    except Exception:
+        return None
+
+    result = {
+        "hostname": socket.gethostname(),
+        "hashrate": 0,
+        "hashrate_10s": 0,
+        "uptime": 0,
+        "shares_good": 0,
+        "shares_bad": 0,
+        "worker_id": "stdout",
+    }
+
+    got_speed = False
+    got_shares = False
+    for line in reversed(lines):
+        parsed = parse_xmrig_line(line)
+        if parsed:
+            for k, v in parsed.items():
+                if v is not None and (
+                    (k.startswith("hashrate") and not got_speed)
+                    or (k.startswith("shares_") and not got_shares)
+                ):
+                    result[k] = v
+            if "hashrate" in parsed:
+                got_speed = True
+            if "shares_good" in parsed:
+                got_shares = True
+            if got_speed and got_shares:
+                break
+
+    return result if result["hashrate"] > 0 else None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SERVER
+# ═══════════════════════════════════════════════════════════════════
+
+
+def _clean_text(value, field, max_length=MAX_MINER_ID_LENGTH):
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    value = value.strip()
+    if not value or len(value) > max_length:
+        raise ValueError(f"{field} must contain 1-{max_length} characters")
+    if any(unicodedata.category(char).startswith("C") for char in value):
+        raise ValueError(f"{field} contains control characters")
+    return value
+
+
+def _nonnegative_number(value, field, integer=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be numeric")
+    try:
+        value = float(value)
+    except OverflowError as error:
+        raise ValueError(f"{field} is too large") from error
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{field} must be finite and non-negative")
+    return int(value) if integer else value
+
+
+def normalize_report(report):
+    """Validate untrusted agent data before storing or rendering it."""
+    if not isinstance(report, dict):
+        raise ValueError("report must be a JSON object")
+
+    identity = report.get("miner_id") or report.get("hostname")
+    miner_id = _clean_text(identity, "miner_id")
+    normalized = {"miner_id": miner_id}
+
+    for field in ("algo",):
+        value = report.get(field)
+        if value is not None:
+            normalized[field] = _clean_text(value, field)
+
+    wallet_suffix = report.get("wallet_suffix")
+    if wallet_suffix is not None:
+        normalized["wallet_suffix"] = normalize_wallet_suffix(wallet_suffix)
+
+    for field in (
+        "hashrate", "hashrate_10s", "hashrate_60s", "hashrate_15m",
+        "hashrate_max", "difficulty",
+    ):
+        normalized[field] = _nonnegative_number(report.get(field, 0), field)
+
+    for field in ("uptime", "shares_good", "shares_bad"):
+        normalized[field] = _nonnegative_number(
+            report.get(field, 0), field, integer=True
+        )
+
+    hugepages = report.get("hugepages")
+    if hugepages is not None:
+        if not isinstance(hugepages, list) or len(hugepages) > 8:
+            raise ValueError("hugepages must be a list containing at most 8 items")
+        normalized["hugepages"] = [
+            _nonnegative_number(value, f"hugepages[{index}]", integer=True)
+            for index, value in enumerate(hugepages)
+        ]
+
+    return miner_id, normalized
+
+
+class MinerState:
+    """Thread-safe in-memory store for miner reports."""
+    def __init__(self):
+        self.lock = Lock()
+        self.miners = {}  # miner_id -> {data, last_seen}
+
+    def report(self, miner_id, data):
+        with self.lock:
+            now = time.time()
+            for old_id, entry in list(self.miners.items()):
+                if now - entry["last_seen"] > STALE_SECONDS:
+                    del self.miners[old_id]
+            if miner_id not in self.miners and len(self.miners) >= MAX_MINERS:
+                return False
+            self.miners[miner_id] = {
+                "data": data,
+                "last_seen": now,
+            }
+            return True
+
+    def get_all(self):
+        with self.lock:
+            result = {}
+            now = time.time()
+            for mid, entry in list(self.miners.items()):
+                if now - entry["last_seen"] > STALE_SECONDS:
+                    del self.miners[mid]
+                    continue
+                result[mid] = {
+                    **entry["data"],
+                    "last_seen": entry["last_seen"],
+                }
+            return result
+
+    def get_combined_hashrate(self):
+        with self.lock:
+            now = time.time()
+            total = 0
+            for mid, entry in list(self.miners.items()):
+                if now - entry["last_seen"] <= STALE_SECONDS:
+                    total += entry["data"].get("hashrate", 0)
+            return total
+
+
+state = MinerState()
+
+
+class RequestHandler(BaseHTTPRequestHandler):
+    server_version = "xmr-daemon"
+    sys_version = ""
+
+    def send_json(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def authorized(self):
+        expected = getattr(self.server, "auth_token", None)
+        if not expected:
+            return True
+        supplied = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        return supplied.startswith(prefix) and secrets.compare_digest(
+            supplied[len(prefix):], expected
+        )
+
+    def require_authorization(self):
+        if self.authorized():
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", "Bearer")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        return False
+
+    def do_POST(self):
+        if self.path == "/report":
+            if not self.require_authorization():
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self.send_json(400, {"error": "invalid Content-Length"})
+                return
+            if length <= 0:
+                self.send_json(411, {"error": "Content-Length required"})
+                return
+            if length > MAX_REPORT_BYTES:
+                self.send_json(413, {"error": "report too large"})
+                return
+            self.connection.settimeout(5)
+            try:
+                body = self.rfile.read(length)
+            except (TimeoutError, OSError):
+                self.send_json(408, {"error": "request body timeout"})
+                return
+            try:
+                report = json.loads(body)
+                miner_id, report = normalize_report(report)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self.send_json(400, {"error": "invalid JSON"})
+                return
+            except ValueError as error:
+                self.send_json(422, {"error": str(error)})
+                return
+
+            if not state.report(miner_id, report):
+                self.send_json(503, {"error": "miner capacity reached"})
+                return
+            self.send_json(200, {"status": "ok", "miners": len(state.get_all())})
+        else:
+            self.send_json(404, {"error": "not found"})
+
+    def do_GET(self):
+        if self.path == "/stats":
+            if not self.require_authorization():
+                return
+            miners = state.get_all()
+            combined = state.get_combined_hashrate()
+            self.send_json(200, {
+                "combined_hashrate": combined,
+                "miner_count": len(miners),
+                "miners": miners,
+                "server_time": time.time(),
+            })
+        elif self.path == "/health":
+            self.send_json(200, {"status": "ok"})
+        else:
+            self.send_json(404, {"error": "not found"})
+
+    def log_message(self, format, *args):
+        pass  # quiet
+
+
+def run_server(hosts, port, token=None):
+    servers = []
+    try:
+        for host in hosts:
+            servers.append(ThreadingHTTPServer((host, port), RequestHandler))
+    except Exception:
+        for server in servers:
+            server.server_close()
+        raise
+    for server in servers:
+        server.daemon_threads = True
+        server.auth_token = token
+    for host in hosts:
+        print(f"  Server listening on {host}:{port}")
+    print(f"  Agents point here:  xmr-daemon agent --server {socket.gethostname()}:{port}")
+    print(f"  Dashboard:          xmr-daemon watch --server {socket.gethostname()}:{port}")
+    print("  Ctrl+C to stop\n")
+    for server in servers[1:]:
+        Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        servers[0].serve_forever()
+    except KeyboardInterrupt:
+        print("\n  Server stopped.")
+    finally:
+        for server in servers:
+            server.server_close()
+
+
+# ═══════════════════════════════════════════════════════════════════
+# AGENT
+# ═══════════════════════════════════════════════════════════════════
+
+def run_agent(server_addr, xmrig_host, xmrig_port, interval, agent_name,
+              logfile=None, wallet_suffix=None, token=None):
+    server_url = f"http://{server_addr}/report"
+    miner_id = agent_name
+
+    print(f"  Agent: {miner_id}")
+    if logfile:
+        print(f"  Source: API ({xmrig_host}:{xmrig_port}) → fallback log ({logfile})")
+    else:
+        print(f"  XMRig: {xmrig_host}:{xmrig_port}")
+    print(f"  Server: {server_addr}")
+    print(f"  Interval: {interval}s\n")
+
+    while True:
+        data = fetch_xmrig(xmrig_host, xmrig_port)
+
+        if not data and logfile:
+            data = fetch_from_log(logfile)
+            if data:
+                data["worker_id"] = f"log:{data.get('worker_id', 'stdout')}"
+
+        if data:
+            source = "log" if data.get("worker_id", "").startswith("log:") else "API"
+            data = {
+                key: value for key, value in data.items()
+                if key not in ("hostname", "worker_id")
+            }
+            data["miner_id"] = miner_id
+            if wallet_suffix:
+                data["wallet_suffix"] = wallet_suffix
+            try:
+                resp = _api_post(server_url, data, token)
+                now = datetime.now().strftime("%H:%M:%S")
+                print(f"  [{now}] Reported {fmt_hash(data['hashrate'])} [{source}] — {resp.get('miners', '?')} miners online")
+            except Exception as e:
+                now = datetime.now().strftime("%H:%M:%S")
+                print(f"  [{now}] Server unreachable: {e}", file=sys.stderr)
+        else:
+            now = datetime.now().strftime("%H:%M:%S")
+            if logfile:
+                print(f"  [{now}] API dead, log empty — nothing to report", file=sys.stderr)
+            else:
+                print(
+                    f"  [{now}] XMRig unreachable at {xmrig_host}:{xmrig_port}",
+                    file=sys.stderr,
+                )
+
+        time.sleep(interval)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# WATCH (Dashboard)
+# ═══════════════════════════════════════════════════════════════════
+
+def plain_watch(server_addr, interval, wallet_suffix=None, token=None):
+    print("\033[?25l", end="")
+    server_url = f"http://{server_addr}/stats"
+    history = {}  # miner_id -> list of hashrates
+    max_history = 30
+
+    try:
+        while True:
+            try:
+                data = _api_get(server_url, token)
+            except Exception as e:
+                print(f"\033[H\033[2J  Error: {e}")
+                time.sleep(interval)
+                continue
+
+            combined = data.get("combined_hashrate", 0)
+            miners = data.get("miners", {})
+            now = datetime.now().strftime("%H:%M:%S")
+
+            # Update history
+            for mid, mdata in miners.items():
+                if mid not in history:
+                    history[mid] = []
+                history[mid].append(mdata.get("hashrate", 0))
+                if len(history[mid]) > max_history:
+                    history[mid] = history[mid][-max_history:]
+
+            print("\033[H\033[2J")
+            print(f"  ⛏  XMR Daemon Dashboard — {now}")
+            print("  ═════════════════════════════════════════")
+            print(f"  Combined: {fmt_hash(combined):>14}")
+            print(f"  Miners:   {len(miners):>14}")
+            print("  ─────────────────────────────────────────")
+
+            if not miners:
+                print("  No miners connected.")
+            else:
+                # Per-miner table
+                print(f"  {'MINER':<20} {'WALLET':<6} {'HR':>12} {'10s':>12} {'SEEN':>10}")
+                print(f"  {'─'*20} {'─'*6} {'─'*12} {'─'*12} {'─'*10}")
+                for mid in sorted(miners.keys()):
+                    m = miners[mid]
+                    hr = m.get("hashrate", 0)
+                    hr10 = m.get("hashrate_10s", 0)
+                    seen = fmt_ago(m.get("last_seen", 0))
+                    name = mid[:20]
+                    suffix = m.get("wallet_suffix") or wallet_suffix or "—"
+                    print(f"  {name:<20} {suffix:<6} {fmt_hash(hr):>12} {fmt_hash(hr10):>12} {seen:>10}")
+
+                # Combined sparkline
+                if history:
+                    all_vals = []
+                    for hlist in history.values():
+                        all_vals.extend(hlist)
+                    if all_vals:
+                        combined_hist = []
+                        for i in range(min(len(h) for h in history.values()) if history else 0):
+                            total = sum(h[i] for h in history.values() if i < len(h))
+                            combined_hist.append(total)
+                        if combined_hist:
+                            hmin, hmax = min(combined_hist), max(combined_hist)
+                            if hmax > hmin:
+                                chars = "▁▂▃▄▅▆▇█"
+                                spark = "".join(
+                                    chars[int((v-hmin)/(hmax-hmin)*(len(chars)-1))]
+                                    for v in combined_hist
+                                )
+                                print(f"\n  Trend: {spark}")
+
+            print("\n  Ctrl+C: quit")
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("\033[?25h\n")
+
+
+def _control_summary(action, results):
+    failures = [result["name"] for result in results if not result["ok"]]
+    if failures:
+        return f"{action.title()} failed: {', '.join(failures)}"
+    verb = "Paused" if action == "pause" else "Resumed"
+    return f"{verb} {len(results)}/{len(results)} miners"
+
+
+def rich_watch(server_addr, interval, wallet_suffix=None, control_config=None,
+               token=None):
+    console = Console()
+    server_url = f"http://{server_addr}/stats"
+    history = {}
+    max_history = 60
+    control_status = ""
+    control_miners = load_control_config(control_config) if control_config else []
+    configured_names = {miner["name"] for miner in control_miners}
+
+    def build(data):
+        combined = data.get("combined_hashrate", 0)
+        miners = data.get("miners", {})
+        display_names = set(miners) | configured_names
+        now = datetime.now().strftime("%H:%M:%S")
+
+        layout = Layout()
+        layout.split_column(
+            Layout(name="header", size=3),
+            Layout(name="body"),
+            Layout(name="footer", size=3),
+        )
+
+        # Header
+        hdr = Text()
+        hdr.append("⛏  ", style="bold yellow")
+        hdr.append("XMR Daemon", style="bold cyan")
+        hdr.append(f"  —  {now}", style="dim")
+        hdr.append("\n")
+        hdr.append("Combined: ", style="dim")
+        if combined >= 50_000:
+            cstyle = "bold green"
+        elif combined >= 10_000:
+            cstyle = "bold yellow"
+        else:
+            cstyle = "bold red"
+        hdr.append(fmt_hash(combined), style=cstyle)
+        if control_config:
+            hdr.append(
+                f"  |  {len(miners)} active / {len(configured_names)} configured",
+                style="dim",
+            )
+        else:
+            hdr.append(f"  |  {len(miners)} miners", style="dim")
+        layout["header"].update(Panel(hdr, box=box.HEAVY, border_style="cyan"))
+
+        # Body
+        body = Layout()
+        body.split_row(
+            Layout(name="miners", ratio=3),
+            Layout(name="trend", ratio=2),
+        )
+
+        # Miners table
+        table = Table(show_header=True, box=box.SIMPLE, padding=(0, 1))
+        table.add_column("Miner", style="bold", no_wrap=True)
+        table.add_column("Wallet", style="cyan", no_wrap=True)
+        table.add_column("Hashrate", justify="right")
+        table.add_column("10s", justify="right")
+        table.add_column("Uptime", justify="right", style="dim")
+        table.add_column("Seen", justify="right", style="dim")
+
+        if not display_names:
+            table.add_row("—", "—", "—", "—", "—", "—")
+        else:
+            for mid in sorted(display_names):
+                m = miners.get(mid, {})
+                hr = m.get("hashrate", 0)
+                hr10 = m.get("hashrate_10s", 0)
+                uptime = fmt_uptime(m.get("uptime", 0)) if mid in miners else "—"
+                seen = fmt_ago(m.get("last_seen", 0)) if mid in miners else "paused"
+                suffix = m.get("wallet_suffix") or wallet_suffix or "—"
+
+                if hr >= 30_000:
+                    hr_style = "green"
+                elif hr >= 5_000:
+                    hr_style = "yellow"
+                else:
+                    hr_style = "dim"
+
+                table.add_row(
+                    mid,
+                    suffix,
+                    Text(fmt_hash(hr), style=hr_style),
+                    fmt_hash(hr10),
+                    uptime,
+                    seen,
+                )
+
+        body["miners"].update(Panel(table, title="Miners", title_align="left", border_style="blue"))
+
+        # Trend sparkline
+        trend = Text()
+        if history:
+            combined_hist = []
+            n = min(len(h) for h in history.values()) if history else 0
+            for i in range(n):
+                total = sum(h[i] for h in history.values() if i < len(h))
+                combined_hist.append(total)
+
+            if combined_hist and len(combined_hist) > 1:
+                hmin, hmax = min(combined_hist), max(combined_hist)
+                if hmax > hmin:
+                    chars = "▁▂▃▄▅▆▇█"
+                    spark = "".join(
+                        chars[int((v-hmin)/(hmax-hmin)*(len(chars)-1))]
+                        for v in combined_hist
+                    )
+                    trend.append(spark, style="cyan")
+                    trend.append(f"\n\n{fmt_hash(hmin)} — {fmt_hash(hmax)}")
+                    trend.append(f"\n{len(combined_hist)} samples")
+                else:
+                    trend.append("Flat", style="dim")
+            elif combined_hist:
+                trend.append("Collecting...", style="dim")
+        else:
+            trend.append("No data yet", style="dim")
+
+        body["trend"].update(Panel(trend, title="Combined Trend", title_align="left", border_style="green"))
+        layout["body"].update(body)
+
+        # Footer
+        if data.get("error"):
+            footer = Text(f"{data['error']}  |  Ctrl+C: quit", style="bold red")
+        else:
+            footer = Text(f"Polling {server_addr} every {interval}s", style="dim")
+            if control_config:
+                footer.append("  |  P pause all  |  R resume all", style="bold yellow")
+            footer.append("  |  Ctrl+C: quit", style="dim")
+            if control_status:
+                style = "bold red" if "failed" in control_status.lower() else "bold green"
+                footer.append(f"  |  {control_status}", style=style)
+        layout["footer"].update(Panel(footer, box=box.SIMPLE, border_style="dim"))
+
+        return layout
+
+    old_terminal = None
+    stdin_fd = None
+    try:
+        if control_config and sys.stdin.isatty():
+            stdin_fd = sys.stdin.fileno()
+            old_terminal = termios.tcgetattr(stdin_fd)
+            tty.setcbreak(stdin_fd)
+        with Live(console=console, refresh_per_second=4, screen=True) as live:
+            while True:
+                try:
+                    data = _api_get(server_url, token)
+                except Exception:
+                    data = {"combined_hashrate": 0, "miners": {}, "error": "server unreachable"}
+
+                miners = data.get("miners", {})
+                for mid, mdata in miners.items():
+                    if mid not in history:
+                        history[mid] = []
+                    history[mid].append(mdata.get("hashrate", 0))
+                    if len(history[mid]) > max_history:
+                        history[mid] = history[mid][-max_history:]
+
+                # Cleanup stale miners
+                for mid in list(history.keys()):
+                    if mid not in miners:
+                        del history[mid]
+
+                layout = build(data)
+                live.update(layout)
+
+                if stdin_fd is None:
+                    time.sleep(interval)
+                    continue
+                ready, _, _ = select.select([sys.stdin], [], [], interval)
+                if ready:
+                    key = sys.stdin.read(1).lower()
+                    if key in ("p", "r"):
+                        action = "pause" if key == "p" else "resume"
+                        results = run_control_action(control_config, action)
+                        control_status = _control_summary(action, results)
+                        live.update(build(data))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old_terminal is not None:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_terminal)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# MAIN
+# ═══════════════════════════════════════════════════════════════════
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="XMR Daemon — distributed Monero mining monitor",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Modes:
+  serve   Start aggregation server (this machine)
+  agent   Report local XMRig stats to server
+  watch   Live dashboard showing all miners
+
+Examples:
+  xmr-daemon serve                                    Start localhost server on :9696
+  xmr-daemon serve --host 127.0.0.1 --host 192.168.1.10  Localhost + LAN
+  xmr-daemon serve --port 12345                       Server on custom port
+  xmr-daemon agent --server 192.168.1.10:9696         Agent pointing to server
+  xmr-daemon agent --server 192.168.1.10:9696 --name rig1   Named agent
+  xmr-daemon watch --server 192.168.1.10:9696         Dashboard
+  xmr-daemon watch --server localhost:9696 --plain    Dashboard, plain text
+""",
+    )
+    sub = parser.add_subparsers(dest="mode", help="Mode")
+
+    # serve
+    p_serve = sub.add_parser("serve", help="Start aggregation server")
+    p_serve.add_argument("--host", dest="hosts", action="append",
+                         help="Address to listen on; repeatable (default: 127.0.0.1)")
+    p_serve.add_argument("--port", "-p", type=valid_port, default=DEFAULT_SERVER_PORT)
+    p_serve.add_argument("--token-file", help="Private shared-token file")
+
+    # agent
+    p_agent = sub.add_parser("agent", help="Report XMRig stats to server")
+    p_agent.add_argument("--server", "-s", default=f"localhost:{DEFAULT_SERVER_PORT}",
+                         help="Server address host:port (default: localhost:9696)")
+    p_agent.add_argument("--xmrig-host", default="127.0.0.1", help="XMRig HTTP API host")
+    p_agent.add_argument("--xmrig-port", type=valid_port, default=DEFAULT_XMRIG_PORT,
+                         help="XMRig HTTP API port")
+    p_agent.add_argument("--interval", "-i", type=positive_int, default=3,
+                         help="Report interval in seconds (default: 3)")
+    p_agent.add_argument(
+        "--name", "-n", required=True,
+        help="Public miner alias (required; do not use a private hostname)",
+    )
+    p_agent.add_argument("--logfile", "-l", help="Fallback: parse XMRig stdout log file")
+    p_agent.add_argument("--wallet-suffix", type=wallet_suffix_arg,
+                         help="Last 5 wallet-address characters to report")
+    p_agent.add_argument("--token-file", help="Private shared-token file")
+
+    # watch
+    p_watch = sub.add_parser("watch", help="Live dashboard")
+    p_watch.add_argument("--server", "-s", default=f"localhost:{DEFAULT_SERVER_PORT}",
+                         help="Server address host:port")
+    p_watch.add_argument("--interval", "-i", type=positive_int, default=3,
+                         help="Poll interval (default: 3)")
+    p_watch.add_argument("--plain", "-p", action="store_true",
+                         help="Plain text mode (no Rich)")
+    p_watch.add_argument("--wallet-suffix", type=wallet_suffix_arg,
+                         help="Fallback wallet suffix shown for every miner")
+    p_watch.add_argument("--control-config",
+                         help="Local JSON miner-control configuration")
+    p_watch.add_argument("--token-file", help="Private shared-token file")
+
+    # control
+    p_control = sub.add_parser("control", help="Pause or resume configured miners")
+    p_control.add_argument("action", choices=("pause", "resume"))
+    p_control.add_argument("--config", required=True,
+                           help="Local JSON miner-control configuration")
+
+    args = parser.parse_args()
+
+    if args.mode == "serve":
+        try:
+            token = load_token_file(args.token_file)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        run_server(args.hosts or ["127.0.0.1"], args.port, token)
+
+    elif args.mode == "agent":
+        server_addr = args.server
+        if ":" not in server_addr:
+            server_addr = f"{server_addr}:{DEFAULT_SERVER_PORT}"
+        try:
+            token = load_token_file(args.token_file)
+            run_agent(server_addr, args.xmrig_host, args.xmrig_port,
+                      args.interval, args.name, args.logfile, args.wallet_suffix,
+                      token)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        except KeyboardInterrupt:
+            print("\n  Agent stopped.")
+
+    elif args.mode == "watch":
+        server_addr = args.server
+        if ":" not in server_addr:
+            server_addr = f"{server_addr}:{DEFAULT_SERVER_PORT}"
+        try:
+            token = load_token_file(args.token_file)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        use_rich = HAS_RICH and not args.plain
+        if use_rich:
+            rich_watch(server_addr, args.interval, args.wallet_suffix,
+                       args.control_config, token)
+        else:
+            plain_watch(server_addr, args.interval, args.wallet_suffix, token)
+
+    elif args.mode == "control":
+        try:
+            results = run_control_action(args.config, args.action)
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            parser.error(str(error))
+        for result in results:
+            status = "ok" if result["ok"] else "FAILED"
+            detail = f" — {result['detail']}" if result["detail"] else ""
+            print(f"{result['name']}: {status}{detail}")
+        if not all(result["ok"] for result in results):
+            raise SystemExit(1)
+
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

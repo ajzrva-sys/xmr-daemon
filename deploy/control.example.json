@@ -1,0 +1,42 @@
+{
+  "miners": [
+    {
+      "name": "linux-user-service",
+      "host": "MINER_HOST",
+      "user": "MINER_USER",
+      "method": "systemd-user",
+      "unit": "xmrig.service"
+    },
+    {
+      "name": "linux-system-service",
+      "host": "MINER_HOST",
+      "user": "MINER_USER",
+      "method": "systemd-system",
+      "unit": "xmrig.service"
+    },
+    {
+      "name": "macos-system-service",
+      "host": "MINER_HOST",
+      "user": "MINER_USER",
+      "method": "launchd-system",
+      "label": "com.example.xmrig",
+      "plist": "/Library/LaunchDaemons/com.example.xmrig.plist"
+    },
+    {
+      "name": "macos-user-job",
+      "method": "launchd-user",
+      "label": "com.example.xmrig",
+      "executable": "/absolute/path/to/xmrig",
+      "args": ["--config=/absolute/path/to/config.json"]
+    },
+    {
+      "name": "tmux-miner",
+      "host": "MINER_HOST",
+      "user": "MINER_USER",
+      "method": "tmux",
+      "session": "xmrig",
+      "executable": "/absolute/path/to/xmrig",
+      "args": ["--config=/absolute/path/to/config.json"]
+    }
+  ]
+}

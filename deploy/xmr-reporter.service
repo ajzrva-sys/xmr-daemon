@@ -1,0 +1,21 @@
+[Unit]
+Description=XMR hashrate reporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/xmr-daemon agent --server CHANGE_ME:9696 --name MINER_NAME --token-file %h/.config/xmr-daemon/token
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+# Add --logfile %h/xmrig.log to ExecStart for fallback log parsing.
+
+[Install]
+WantedBy=default.target
